@@ -1,6 +1,6 @@
 {
   "name": "ownmind",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "One long-term memory for all your AI tools: a self-hosted MCP memory server on Neon's free plan, with optional two-way Obsidian or Notion sync.",
   "type": "module",
   "bin": { "ownmind": "bin/ownmind.mjs" },
