@@ -3,32 +3,13 @@
   "version": "2.1.0",
   "description": "One long-term memory for all your AI tools: a self-hosted MCP memory server on Neon's free plan, with optional two-way Obsidian or Notion sync.",
   "type": "module",
-  "bin": {
-    "ownmind": "bin/ownmind.mjs"
-  },
-  "files": [
-    "bin",
-    "src",
-    "db",
-    "scripts",
-    "skills",
-    "obsidian-sync/sync.mjs",
-    "obsidian-sync/package.json",
-    "obsidian-sync/package-lock.json",
-    "obsidian-sync/install-macos.sh",
-    "neon.ts",
-    ".env.example"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/aNasiusA/ownmind.git"
-  },
+  "bin": { "ownmind": "bin/ownmind.mjs" },
+  "files": ["bin", "src", "db", "scripts", "skills", "obsidian-sync/sync.mjs", "obsidian-sync/package.json", "obsidian-sync/package-lock.json", "obsidian-sync/install-macos.sh", "neon.ts", ".env.example"],
+  "repository": { "type": "git", "url": "git+https://github.com/aNasiusA/ownmind.git" },
   "homepage": "https://github.com/aNasiusA/ownmind#readme",
   "bugs": "https://github.com/aNasiusA/ownmind/issues",
   "license": "MIT",
-  "engines": {
-    "node": ">=22.20"
-  },
+  "engines": { "node": ">=22.20" },
   "scripts": {
     "setup-db": "node scripts/setup-db.mjs",
     "keygen": "node scripts/keygen.mjs",
@@ -37,18 +18,7 @@
     "bench": "node --no-warnings bench/run.mjs",
     "typecheck": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --allowImportingTsExtensions src/index.ts"
   },
-  "keywords": [
-    "mcp",
-    "cli",
-    "memory",
-    "claude",
-    "ai",
-    "neon",
-    "postgres",
-    "obsidian",
-    "notion",
-    "self-hosted"
-  ],
+  "keywords": ["mcp", "cli", "memory", "claude", "ai", "neon", "postgres", "obsidian", "notion", "self-hosted"],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@neon/config": "^1.14.20",
