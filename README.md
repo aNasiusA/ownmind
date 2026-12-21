@@ -377,6 +377,7 @@ What it can't do is match meaning without shared words: "what do I drink in the 
 ## Security and privacy
 
 - **Your data stays in your database.** The server never sends memories anywhere except to the client that asked. The AI tools you connect do see the memories they read, under their own privacy terms.
+- **Logs hold no memories.** Each tool call writes one line to your function's logs: the tool's name, the calling app and the response size. What was asked and what came back are never logged.
 - **One secret key** protects the server: compared in constant time, minimum 32 characters, accepted as `Authorization: Bearer`, an `x-api-key` header, or a `?key=` URL parameter for clients that can't send headers. Prefer headers where you can. A URL with the key in it is a password.
 - **Rotate the key** if it leaks, for example on a screen recording. See [Rotating your key](#rotating-your-key).
 - **Never store secrets.** The server tells AIs not to save passwords or API keys, but they can make mistakes, so review your memories now and then (Obsidian or Notion makes this easy).

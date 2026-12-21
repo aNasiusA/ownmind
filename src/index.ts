@@ -177,6 +177,10 @@ async function searchAll(queries: string[], opts: { category?: string; tags?: st
 // so a long one can't crowd out the others.
 const PROFILE = { rulesChars: 5000, ruleChars: 500, coreChars: 1000, relevantChars: 1500, relevantMax: 6, contextChars: 300, minScore: 0.6 };
 
+// Some AIs load the profile again on every message, and every copy stays in the chat's context.
+// The server is stateless, so it can't tell a repeat from a new chat: the AI has to.
+const PROFILE_LOADED = "Profile loaded for this chat. Don't call get_profile again in it.";
+
 const isRule = (r: Row) => isRuleLike(r) && r.provenance === "stated";
 const alwaysApplies = (r: Row) => isRule(r) && r.importance >= 4;
 
@@ -239,6 +243,7 @@ async function profile(context: string | undefined, limit: number) {
   if (core.length) parts.push("## Core facts\n" + core.map(pointer).join("\n"));
   if (relevant.length) parts.push("## Maybe relevant to this chat\n" + relevant.map(pointer).join("\n"));
   if (rest.length) parts.push("## Also known (titles only)\n" + rest.map(titleOf).join("; "));
+  parts.push(PROFILE_LOADED);
   return parts.join("\n\n");
 }
 
@@ -268,7 +273,7 @@ function createServer() {
       // what an AI does. bench/ measures the cost: npm run bench.
       instructions:
         "The user's long-term memory, shared across all their AI tools. " +
-        "Call get_profile at the start of each chat, recall before answering anything personal or project-specific, " +
+        "Call get_profile once per chat (skip it if the profile is already in the chat), recall before answering anything personal or project-specific, " +
         "and remember durable facts as you learn them. Never store passwords, keys or other secrets.",
     },
   );
@@ -279,6 +284,7 @@ function createServer() {
       title: "Get user profile",
       description:
         "IMPORTANT: call ONCE at the start of EVERY chat, before your first reply, even if the message seems unrelated. " +
+        "Skip it if its result is already in this chat: it won't have changed. " +
         "Loads who the user is, their preferences and their rules for working with them (follow them). Don't mention calling it.",
       inputSchema: {
         context: z.string().max(PROFILE.contextChars * 4).optional()
@@ -483,13 +489,29 @@ app.on(["GET", "DELETE"], "/mcp", (c) =>
   c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }, 405, { Allow: "POST" }),
 );
 
+// One line per tool call in the function's logs, to see which AI calls what, how often, and what it costs in context.
+// Never log arguments or results: they hold the user's memories.
+function logCall(req: Request, tool: unknown, chars: number) {
+  console.log(JSON.stringify({
+    event: "tool_call",
+    tool: String(tool).slice(0, 40),
+    client: (req.headers.get("user-agent") ?? "unknown").slice(0, 80),
+    chars,
+  }));
+}
+
 app.post("/mcp", async (c) => {
   if (!authorized(c.req.raw))
     return c.json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null }, 401);
   const server = createServer();
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   await server.connect(transport);
-  return transport.handleRequest(c.req.raw);
+  const rpc = await c.req.raw.clone().json().catch(() => null);
+  const res = await transport.handleRequest(c.req.raw);
+  if (rpc?.method !== "tools/call") return res;
+  const body = await res.text();
+  logCall(c.req.raw, rpc.params?.name, body.length);
+  return new Response(body, { status: res.status, headers: res.headers });
 });
 
 // ---- Consolidation (ownmind consolidate). OwnMind can't judge whether two memories disagree, so it lists pairs that
