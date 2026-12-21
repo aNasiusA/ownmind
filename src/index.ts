@@ -267,7 +267,7 @@ function slimToolList(server: McpServer) {
 
 function createServer() {
   const server = new McpServer(
-    { name: "ownmind", version: "2.0.0" },
+    { name: "ownmind", version: "2.1.0" },
     {
       // Every chat pays for this and for each tool's description and schema, so they say only what changes
       // what an AI does. bench/ measures the cost: npm run bench.
