@@ -86,3 +86,15 @@ CREATE INDEX IF NOT EXISTS memories_search_idx ON memories USING gin (search);
 CREATE INDEX IF NOT EXISTS memories_trgm_idx   ON memories USING gin (content gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS memories_tags_idx   ON memories USING gin (tags);
 CREATE INDEX IF NOT EXISTS memories_live_idx   ON memories (category, importance DESC) WHERE archived_at IS NULL;
+
+-- Search by meaning (optional, see src/embeddings.ts). Stays empty unless embeddings are turned on. In its own table
+-- so the Obsidian and Notion syncs' login can't touch it. content_hash is the text the embedding was made from:
+-- when it no longer matches the memory, the server makes a new one.
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  memory_id    bigint      PRIMARY KEY REFERENCES memories (id) ON DELETE CASCADE,
+  model        text        NOT NULL,
+  content_hash text        NOT NULL,
+  embedding    vector(768) NOT NULL,
+  embedded_at  timestamptz NOT NULL DEFAULT now()
+);

@@ -1,15 +1,17 @@
 // OwnMind: one long-term memory MCP server every AI tool can read from and write to.
 import { timingSafeEqual } from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { Pool, type PoolClient } from "pg";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { attachDatabasePool } from "@neon/functions";
+import { createEmbeddings, EmbeddingError } from "./embeddings.ts";
 import { createUi } from "./ui/index.ts";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 attachDatabasePool(pool);
+const embeddings = createEmbeddings(pool);
 
 const CATEGORIES = ["user", "preference", "feedback", "project", "reference", "fact"] as const;
 // Tags are searched, so synonyms in them let a search find a memory without sharing its words.
@@ -150,21 +152,57 @@ async function search(query: string, opts: { category?: string; tags?: string[];
   return loose;
 }
 
-// Search by meaning without an embedding API: the AI calling recall passes other phrasings and synonyms,
-// each is searched, and the best score per memory wins. Fuzzy matching only runs if no phrasing matched,
-// so one typo-tolerant guess can't crowd out real matches.
+// Several rankings with the same kind of score: each memory keeps its best one.
+function best(lists: Row[][]) {
+  const top = new Map<string, Row>();
+  for (const r of lists.flat()) if ((top.get(r.id)?.score ?? -1) < (r.score ?? 0)) top.set(r.id, r);
+  return [...top.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+}
+
+// Search by words. The AI calling recall passes other phrasings and synonyms; each is searched.
+async function searchByWords(queries: string[], opts: { category?: string; tags?: string[]; limit: number; fuzzy: boolean }) {
+  const ranked = best(await Promise.all(queries.map((q) => search(q, opts))));
+  // Drop weak tail matches (e.g. "git" inside "digital"): anything under 40% of the best score.
+  return ranked.filter((r) => (r.score ?? 0) >= (ranked[0]?.score ?? 0) * 0.4);
+}
+
+// Search by meaning, if embeddings are on (see embeddings.ts); otherwise finds nothing.
+// A memory counts if it is similar enough to any of the phrasings, and not far behind the best match.
+// Both numbers were picked with npm run bench:search and only suit the current model.
+const MEANING = { minSimilarity: 0.65, maxGap: 0.1 };
+async function searchByMeaning(queries: string[], opts: { category?: string; tags?: string[]; limit: number }) {
+  const params: unknown[] = [opts.limit, MEANING.minSimilarity];
+  let filter = IN_USE;
+  if (opts.category) { params.push(opts.category); filter += ` AND category = $${params.length}`; }
+  if (opts.tags?.length) { params.push(opts.tags); filter += ` AND tags && $${params.length}`; }
+  const rows = await embeddings.search(queries, async (vectors) => (await pool.query<Row>(
+    `WITH q AS MATERIALIZED (SELECT v::vector AS v FROM unnest($${params.length + 1}::text[]) AS v),
+          s AS (SELECT e.memory_id, max(1 - (e.embedding <=> q.v)) AS score FROM memory_embeddings e, q GROUP BY e.memory_id)
+     SELECT ${COLS}, s.score FROM memories JOIN s ON s.memory_id = memories.id
+      WHERE ${filter} AND s.score >= $2
+      ORDER BY s.score DESC
+      LIMIT $1`,
+    [...params, vectors])).rows);
+  return rows.filter((r) => (r.score ?? 0) >= (rows[0].score ?? 0) - MEANING.maxGap);
+}
+
+// Word scores and similarities are on different scales, so combine positions, not scores (reciprocal rank fusion).
+function fuse(lists: Row[][]) {
+  const sum = new Map<string, Row>();
+  for (const list of lists) list.forEach((r, i) =>
+    sum.set(r.id, { ...r, score: (sum.get(r.id)?.score ?? 0) + 1 / (60 + i + 1) }));
+  return [...sum.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+}
+
+// Fuzzy matching only runs if nothing else matched, so one typo-tolerant guess can't crowd out real matches.
 async function searchAll(queries: string[], opts: { category?: string; tags?: string[]; limit: number }) {
-  const merge = (lists: Row[][]) => {
-    const best = new Map<string, Row>();
-    for (const r of lists.flat()) if ((best.get(r.id)?.score ?? -1) < (r.score ?? 0)) best.set(r.id, r);
-    const ranked = [...best.values()].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-    // Drop weak tail matches (e.g. "git" inside "digital"): anything under 40% of the best score.
-    const floor = (ranked[0]?.score ?? 0) * 0.4;
-    return ranked.filter((r) => (r.score ?? 0) >= floor).slice(0, opts.limit);
-  };
-  const strict = merge(await Promise.all(queries.map((q) => search(q, { ...opts, fuzzy: false }))));
-  if (strict.length) return strict;
-  return merge(await Promise.all(queries.map((q) => search(q, opts))));
+  const [words, meaning] = await Promise.all([
+    searchByWords(queries, { ...opts, fuzzy: false }),
+    searchByMeaning(queries, opts),
+    embeddings.refresh(),   // catches up on edits made in Obsidian or Notion, for the next search
+  ]);
+  const found = meaning.length ? fuse([words, meaning]) : words;
+  return (found.length ? found : await searchByWords(queries, { ...opts, fuzzy: true })).slice(0, opts.limit);
 }
 
 // get_profile is loaded into every chat, so it only sends in full what every chat needs:
@@ -371,6 +409,7 @@ function createServer() {
         );
         return { saved: rows[0], notes: replaces?.length ? await settle(db, rows[0], replaces) : [] };
       });
+      await embeddings.refresh();
       let out = `Saved:\n${fmt(saved)}`;
       if (notes.length) out += `\n\n${notes.join("\n")}`;
       if (similar.length)
@@ -398,24 +437,28 @@ function createServer() {
       },
       annotations: { idempotentHint: true },
     },
-    async ({ id, title, content, category, tags, importance, source, provenance, replaces }) => transaction(async (db) => {
-      const { rows } = await db.query<Row>(
-        `UPDATE memories SET
-           content    = COALESCE($2, content),
-           category   = COALESCE($3, category),
-           tags       = COALESCE($4, tags),
-           importance = COALESCE($5, importance),
-           source     = COALESCE($6, source),
-           title      = COALESCE($7, title),
-           provenance = COALESCE($8, provenance),
-           updated_at = now()
-         WHERE id = $1 AND archived_at IS NULL RETURNING ${COLS}`,
-        [id, content?.trim() ?? null, category ?? null, tags?.map((t) => t.toLowerCase().trim()) ?? null, importance ?? null, source ?? null, title?.trim() ?? null, provenance ?? null],
-      );
-      if (!rows[0]) return text(`No active memory #${id}.`);
-      const notes = replaces?.length ? await settle(db, rows[0], replaces) : [];
-      return text(`Updated:\n${fmt(rows[0])}${notes.length ? `\n\n${notes.join("\n")}` : ""}`);
-    }),
+    async ({ id, title, content, category, tags, importance, source, provenance, replaces }) => {
+      const reply = await transaction(async (db) => {
+        const { rows } = await db.query<Row>(
+          `UPDATE memories SET
+             content    = COALESCE($2, content),
+             category   = COALESCE($3, category),
+             tags       = COALESCE($4, tags),
+             importance = COALESCE($5, importance),
+             source     = COALESCE($6, source),
+             title      = COALESCE($7, title),
+             provenance = COALESCE($8, provenance),
+             updated_at = now()
+           WHERE id = $1 AND archived_at IS NULL RETURNING ${COLS}`,
+          [id, content?.trim() ?? null, category ?? null, tags?.map((t) => t.toLowerCase().trim()) ?? null, importance ?? null, source ?? null, title?.trim() ?? null, provenance ?? null],
+        );
+        if (!rows[0]) return text(`No active memory #${id}.`);
+        const notes = replaces?.length ? await settle(db, rows[0], replaces) : [];
+        return text(`Updated:\n${fmt(rows[0])}${notes.length ? `\n\n${notes.join("\n")}` : ""}`);
+      });
+      await embeddings.refresh();
+      return reply;
+    },
   );
 
   server.registerTool(
@@ -483,7 +526,7 @@ function authorized(req: Request): boolean {
 const app = new Hono();
 
 app.get("/", (c) => c.text("OwnMind MCP server. Connect MCP clients to /mcp. The web UI is at /app."));
-app.route("/app", createUi(pool, { authorized }));
+app.route("/app", createUi(pool, { authorized, saved: () => embeddings.refresh() }));
 
 app.on(["GET", "DELETE"], "/mcp", (c) =>
   c.json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }, 405, { Allow: "POST" }),
@@ -513,6 +556,26 @@ app.post("/mcp", async (c) => {
   logCall(c.req.raw, rpc.params?.name, body.length);
   return new Response(body, { status: res.status, headers: res.headers });
 });
+
+// ---- Embeddings (ownmind embeddings): how many memories have one, and a way to embed the rest in batches.
+const embeddingsRoute = (work: () => Promise<unknown>) => async (c: Context) => {
+  if (!authorized(c.req.raw)) return c.json({ error: "Unauthorized" }, 401);
+  try {
+    return c.json(await work());
+  } catch (e) {
+    if (e instanceof EmbeddingError) return c.json({ error: e.message }, 502);
+    if ((e as { code?: string }).code === "42P01")
+      return c.json({ error: "Your database needs an upgrade first: run npm run setup-db in your OwnMind folder." }, 409);
+    throw e;
+  }
+};
+
+app.get("/embeddings/status", embeddingsRoute(() => embeddings.status()));
+
+app.post("/embeddings/fill", embeddingsRoute(async () => {
+  if (embeddings.enabled) await embeddings.fill();
+  return embeddings.status();
+}));
 
 // ---- Consolidation (ownmind consolidate). OwnMind can't judge whether two memories disagree, so it lists pairs that
 // share a topic for an AI to check, then the AI settles real conflicts with update_memory's `replaces` and the
