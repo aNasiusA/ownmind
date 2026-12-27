@@ -1,6 +1,7 @@
 // Search benchmark: does recall find the right memory, and how high does it rank it?
-// Runs the server from src/ in-process against your database, calling only recall and get_memory (read-only),
-// so it measures the code on disk, not what is deployed.
+// Runs the server from src/ in-process against your database, calling only recall and get_memory, so it measures the
+// code on disk, not what is deployed. Your memories aren't changed. With search by meaning on, the searches go to
+// Cloudflare, and memories without an up-to-date embedding get one, as in any search.
 //
 //   npm run bench:search                 run, save as bench/results/search-latest.json, compare with search-baseline.json
 //   npm run bench:search -- --save NAME  also save as bench/results/search-NAME.json (use "baseline" for the first run)

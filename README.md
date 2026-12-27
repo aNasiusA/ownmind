@@ -21,7 +21,7 @@ Claude remembers some things. ChatGPT remembers other things. Gemini, Cursor and
 
 - **One memory, every tool.** Anything that speaks remote MCP over HTTP can read and write it: Claude Code, claude.ai (web, desktop and mobile), Cursor, VS Code and more.
 - **Tools that use it on their own.** The server tells connected AIs to load your profile at the start of a chat, check memory before answering anything about you, and save new facts without being asked.
-- **Your data, your database.** Memories live in a Postgres table you own. Nothing is sent to any AI company by the server itself: search runs inside Postgres.
+- **Your data, your database.** Memories live in a Postgres table you own. By default the server sends nothing to any AI company: search runs inside Postgres. ([Search by meaning](#search-by-meaning-optional) is the one exception, and it's off unless you turn it on.)
 - **Free and serverless.** Runs on Neon's free plan, scales to zero when idle and wakes on the next request. No servers to babysit.
 - **A web UI.** Browse, search and edit memories, restore archived ones, and settle conflicts between what you said and what an AI guessed, at `/app` on your server.
 - **Readable and fixable.** Optional two-way sync with Obsidian or Notion: every memory is a note or a database row. Edit it and every AI sees the correction. Delete it and they all forget.
@@ -38,7 +38,7 @@ Everything runs within [Neon's Free plan](https://neon.com/pricing) (no credit c
 | Functions | 1M invocations and 10 active capacity-hours per month | Every memory lookup is one invocation. You won't get close. |
 | Network transfer | 5 GB per month | Memory replies are a few KB each. |
 
-Check [neon.com/pricing](https://neon.com/pricing) for current numbers. Search uses Postgres full-text search plus fuzzy (trigram) matching, so it needs no paid embedding API. See [Search](#search) for the trade-off.
+Check [neon.com/pricing](https://neon.com/pricing) for current numbers. Search uses Postgres full-text search plus fuzzy (trigram) matching, so it needs no paid embedding API. [Search by meaning](#search-by-meaning-optional) is optional and fits in Cloudflare's free plan.
 
 ## Setup (about 5 minutes)
 
@@ -212,6 +212,7 @@ Memory categories: `user` (who you are), `preference` (how you like things), `fe
 | `ownmind profile [context]` | Shows what every AI loads at the start of a chat, e.g. `ownmind profile "fixing a Hono route"`. |
 | `ownmind forget <id>` | Archives a memory. |
 | `ownmind consolidate` | Lists pairs of memories that may contradict each other, for an AI to check (see [Consolidation](#consolidation)). `--json` for scripts, `--all` to ignore the last check, `--done <time>` to mark them checked. |
+| `ownmind embeddings` | Shows whether [search by meaning](#search-by-meaning-optional) is on and how many memories are ready. `on` and `off` switch it (and deploy); `fill` prepares any memories still waiting. |
 | `ownmind ui` | Opens the [web UI](#web-ui) in your browser. |
 | `ownmind ui password` | Changes the web UI password (typed hidden, twice). `--password-stdin` reads it from a pipe instead. |
 | `ownmind logout` | Removes the saved key from this computer. |
@@ -372,11 +373,36 @@ The conflict rules still protect what you said: an inferred memory can't replace
 
 `recall` uses Postgres full-text search (with stemming, so "deploying" matches "deploy") ranked together with trigram similarity, then falls back to word-by-word fuzzy matching so typos like "cofee" still find "coffee". It's free and fast. To find things by meaning without paying for embeddings, it leans on the AI at both ends: `recall` takes synonyms and other phrasings in one call, and `remember` asks for a few search words the text doesn't use as tags, so "workout plan" can find a memory tagged `gym`.
 
-What it can't do is match meaning without shared words: "what do I drink in the morning" won't find "prefers oat milk flat whites". If you want that, you can add an embedding column with [pgvector](https://neon.com/docs/extensions/pgvector) and an embedding model. Neon's AI Gateway offers embedding models but requires prepaid credits, which is why it's not the default here.
+What it can't do is match meaning without shared words: "what do I drink in the morning" won't find "prefers oat milk flat whites". For that, turn on search by meaning.
+
+### Search by meaning (optional)
+
+This uses embeddings: numbers that stand for what a text means, so related texts can be matched even when they share no words. They're made by [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) with your own free Cloudflare account, and stored in your database with [pgvector](https://neon.com/docs/extensions/pgvector).
+
+**It's off by default because it sends your data to Cloudflare:** the title, text and tags of every active memory, and every search. Cloudflare [says](https://developers.cloudflare.com/workers-ai/platform/data-usage/) it doesn't keep this or train on it.
+
+1. In the Cloudflare dashboard, open [Workers AI](https://dash.cloudflare.com/?to=/:account/ai/workers-ai), choose **Use REST API**, and create a Workers AI API token. Copy the token and your account ID.
+2. Run `ownmind embeddings on` and paste them in.
+
+That checks the token, saves both to `.env.local`, upgrades the database, deploys, and prepares the memories you already have. From then on:
+
+- **New and edited memories** are done as they're saved. Edits made in Obsidian or Notion are picked up a few at a time during later searches, or all at once with `ownmind embeddings fill`.
+- **Results from both searches are combined**, so exact words and names still work.
+- **If Cloudflare is down or your daily allowance runs out**, saving still works and search uses words alone until it's back.
+- **Cost:** the free plan's 10,000 neurons a day cover about 65 million tokens with this model (as of December 2026); 140 memories take roughly 15,000. The allowance is shared with anything else you run on Workers AI. Each memory takes about 3 KB more storage.
+- **Speed:** each search and save waits for a reply from Cloudflare, usually under a second.
+
+`ownmind embeddings off` turns it off again. To delete the embeddings too, run `DELETE FROM memory_embeddings;` in your database.
+
+By hand: set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in `.env.local`, run `npm run setup-db` and `npm run deploy`, then `ownmind embeddings fill`.
+
+### Measuring search
+
+`npm run bench:search` (in a clone of this repository) runs a list of searches against your database and reports how often the right memory came up, and how high. Copy `bench/search.example.json` to `bench/search.local.json`, which is git-ignored, and fill it with your own searches and memory ids. Save a run with `-- --save baseline` before changing anything, and later runs are compared with it.
 
 ## Security and privacy
 
-- **Your data stays in your database.** The server never sends memories anywhere except to the client that asked. The AI tools you connect do see the memories they read, under their own privacy terms.
+- **Your data stays in your database.** The server never sends memories anywhere except to the client that asked, unless you turn on [search by meaning](#search-by-meaning-optional), which sends them and your searches to Cloudflare. The AI tools you connect do see the memories they read, under their own privacy terms.
 - **Logs hold no memories.** Each tool call writes one line to your function's logs: the tool's name, the calling app and the response size. What was asked and what came back are never logged.
 - **One secret key** protects the server: compared in constant time, minimum 32 characters, accepted as `Authorization: Bearer`, an `x-api-key` header, or a `?key=` URL parameter for clients that can't send headers. Prefer headers where you can. A URL with the key in it is a password.
 - **Rotate the key** if it leaks, for example on a screen recording. See [Rotating your key](#rotating-your-key).
@@ -429,13 +455,13 @@ OwnMind was called Mnemon until version 2.0. Your server, database and memories 
 | Neon says Functions aren't available | The project is in a region without Functions. Create it in one of the regions listed in step 2. |
 | HTTP 402 from Neon | A free-plan monthly limit was reached. It resets next month. Very unlikely for personal use. |
 | The AI answers without using memory | See [step 7](#7-make-sure-your-ai-actually-uses-it). Also check the connector is switched on in that chat. |
+| Search by meaning finds nothing extra | Run `ownmind embeddings` to see if it's on and how many memories are ready, and `ownmind embeddings fill` to do the rest: it says what's wrong if Cloudflare refuses. |
 | Obsidian notes aren't updating | Check `obsidian-sync/sync.log`. Run `npm run sync` in `obsidian-sync` to see errors directly. |
 | Notion rows aren't updating | Check `notion-sync/sync.log`. `Notion ... 404` means the page or database isn't shared with your integration: open it in Notion, then **⋯ → Connections** and add it. |
 
 ## Roadmap ideas
 
 - OAuth sign-in, so clients like claude.ai don't need the key in the URL
-- Optional semantic search with pgvector
 
 Contributions welcome. Open an issue or a pull request.
 
