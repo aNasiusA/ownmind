@@ -256,6 +256,13 @@ const isServerDir = (d) => fs.existsSync(path.join(d, "neon.ts")) && fs.existsSy
 const readEnvLocal = (d) => {
   try { return fs.readFileSync(path.join(d, ".env.local"), "utf8"); } catch { return ""; }
 };
+// Sets lines in a server folder's .env.local, keeping everything else in it. Readable by you only: it holds secrets.
+function writeEnvLocal(d, vars) {
+  const file = path.join(d, ".env.local");
+  const lines = readEnvLocal(d).replace(/\n+$/, "").split("\n").filter((l) => !Object.keys(vars).some((k) => l.startsWith(`${k}=`)));
+  fs.writeFileSync(file, [...lines, ...Object.entries(vars).map(([k, v]) => `${k}=${v}`)].join("\n") + "\n", { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+}
 const step = (n, total, s) => console.log(`\n${bold(`[${n}/${total}]`)} ${s}`);
 
 // The server's own package.json: just what it needs to run, deploy and be updated.
@@ -349,6 +356,34 @@ async function setUiPassword(cfg, pw) {
   if (!isJson) fail(`Server error (HTTP ${res.status}). If the server was asleep, try again in a few seconds.`);
   if (res.status === 401) fail(`The server rejected your key. Run ${bold("ownmind login")} with the current key.`);
   if (!res.ok) fail(body.error ?? `Server error (HTTP ${res.status}).`);
+}
+
+// ---------- search by meaning (Cloudflare embeddings, made by the server)
+async function checkCloudflare(account, token) {
+  let res;
+  try {
+    res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/run/@cf/google/embeddinggemma-2`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ input: ["hello"] }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) { fail(`Couldn't reach Cloudflare (${e.cause?.code ?? e.name}). Nothing changed.`); }
+  if (res.status === 429) fail("Cloudflare's free daily allowance is used up. It resets at 00:00 UTC. Nothing changed.");
+  if (!res.ok) fail(`Cloudflare rejected that account ID and token (HTTP ${res.status}). The token needs the Workers AI permission. Nothing changed.`);
+}
+
+// The server embeds a batch per call; keep calling until none are left.
+async function fillEmbeddings(cfg) {
+  let s = await api(cfg, "GET", "embeddings/status");
+  if (!s.enabled) fail(`Search by meaning is off on this server. Turn it on with ${bold("ownmind embeddings on")}.`);
+  while (s.embedded < s.total) {
+    const before = s.embedded;
+    s = await api(cfg, "POST", "embeddings/fill");
+    if (s.embedded <= before) fail(`Stopped at ${s.embedded} of ${s.total} memories. Run ${bold("ownmind embeddings fill")} to carry on.`);
+    console.log(dim(`  ${s.embedded} of ${s.total} memories`));
+  }
+  ok(`All ${s.total} memories can be found by meaning.`);
 }
 
 async function askNewPassword(noTty) {
@@ -686,6 +721,71 @@ const commands = {
     if (data.checked_until) console.log(dim(`When done: ownmind consolidate --done ${data.checked_until}`));
   },
 
+  // Search by meaning: optional, because it sends memories and searches to Cloudflare.
+  async embeddings(args, flags) {
+    const sub = args[0] ?? "status";
+    if (sub === "status") {
+      const s = await api(readConfig(), "GET", "embeddings/status");
+      if (!s.enabled) return console.log(`Search by meaning is ${bold("off")}. Turn it on with ${bold("ownmind embeddings on")}.`);
+      ok(`Search by meaning is ${bold("on")} ${dim(`(${s.model})`)}`);
+      console.log(`  ${bold(s.embedded)} of ${s.total} memories ready${s.embedded < s.total ? `. Do the rest now with ${bold("ownmind embeddings fill")}` : ""}`);
+      return;
+    }
+    if (sub === "fill") return fillEmbeddings(readConfig());
+    if (sub !== "on" && sub !== "off") fail(`Try ${bold("ownmind embeddings")}, or ${bold("on")}, ${bold("off")} or ${bold("fill")} after it.`);
+
+    const dir = [args[1] && path.resolve(args[1]), savedConfig().dir, process.cwd()].filter(Boolean).find(isServerDir);
+    if (!dir) fail(`Couldn't find your OwnMind folder. Run this inside it, or: ${bold(`ownmind embeddings ${sub} <folder>`)}`);
+    const cfg = readConfig();
+
+    if (sub === "off") {
+      needNeon();
+      writeEnvLocal(dir, { CLOUDFLARE_ACCOUNT_ID: "", CLOUDFLARE_API_TOKEN: "" });
+      deploy(dir);
+      ok("Search by meaning is off, and nothing more is sent to Cloudflare.");
+      return console.log(dim("  The embeddings already made stay in your database, unused."));
+    }
+
+    const total = 4;
+    console.log(`${bold("Turning on search by meaning")} ${dim(`(in ${dir})`)}`);
+    console.log("  The text of every memory, and every search, will be sent to Cloudflare Workers AI to be turned into");
+    console.log("  embeddings, using your own account. Its free daily allowance is far more than a personal memory needs.");
+    if (!flags.yes && !/^y/i.test(await ask("  Go ahead? [y/N] ", { noTty: "Add --yes, --account-id and --token-stdin instead." }))) return console.log("Nothing changed.");
+    needNeon();
+
+    step(1, total, "Checking your Cloudflare account");
+    const saved = (k) => readEnvLocal(dir).match(new RegExp(`^${k}=["']?([^"'\\n]+)`, "m"))?.[1].trim();
+    const noTty = "Use --account-id and --token-stdin instead.";
+    let account = flags["account-id"] ?? saved("CLOUDFLARE_ACCOUNT_ID");
+    let token = flags["token-stdin"] ? readStdin() : saved("CLOUDFLARE_API_TOKEN");
+    if (!account || !token) console.log(`  Find both at ${bold("https://dash.cloudflare.com/?to=/:account/ai/workers-ai")} under "Use REST API".`);
+    account ??= await ask("  Account ID: ", { noTty });
+    token ??= await ask("  API token (hidden): ", { secret: true, noTty });
+    if (!/^[0-9a-f]{32}$/i.test(account)) fail("The account ID should be 32 letters and digits. Nothing changed.");
+    if (!/^[\w-]+$/.test(token)) fail("That doesn't look like an API token. Nothing changed.");
+    await checkCloudflare(account, token);
+    writeEnvLocal(dir, { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token });
+    ok("Cloudflare works. Saved to .env.local.");
+
+    step(2, total, "Upgrading the database");
+    if (!runNode("scripts/setup-db.mjs", [], dir).ok) fail("Couldn't upgrade the database. Fix the error above, then run this again.");
+
+    step(3, total, "Deploying");
+    deploy(dir);
+    // The old version keeps answering for about 20 seconds.
+    for (let i = 0; ; i++) {
+      try { if ((await api(cfg, "GET", "embeddings/status")).enabled) break; }
+      catch (e) { if (!(e instanceof CliError) || i >= 11) throw e; }
+      if (i >= 11) fail(`Deployed, but the server still says it's off. Try ${bold("ownmind embeddings fill")} in a minute.`);
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+    ok("Deployed.");
+
+    step(4, total, "Preparing the memories you already have");
+    await fillEmbeddings(cfg);
+    console.log(dim("  New and edited memories are done as they're saved."));
+  },
+
   // Two-way sync between your memories and a folder in an Obsidian vault. Runs from the server folder.
   async sync(args, flags) {
     if (args[0] !== "obsidian") fail(`Try ${bold("ownmind sync obsidian")}.`);
@@ -808,6 +908,11 @@ ${bold("Use your memory")}
   ownmind forget <id>                archive a memory (it can be restored)
   ownmind consolidate                memories that may contradict, for an AI to check  ${dim("[--json --all --done <time>]")}
 
+${bold("Search by meaning")} ${dim("(optional; sends your memories to Cloudflare)")}
+  ownmind embeddings                 is it on, and how many memories are ready
+  ownmind embeddings on|off          turn it on or off  ${dim("[--account-id --token-stdin --yes]")}
+  ownmind embeddings fill            prepare any memories still waiting
+
 ${bold("Web UI")}
   ownmind ui                         open the web UI in your browser
   ownmind ui password                change the web UI password  ${dim("[--password-stdin]")}
@@ -825,6 +930,7 @@ async function main() {
       title: { type: "string" }, category: { type: "string" }, tags: { type: "string" }, tag: { type: "string" }, also: { type: "string" },
       done: { type: "string" }, json: { type: "boolean" }, all: { type: "boolean" },
       importance: { type: "string" }, limit: { type: "string" }, region: { type: "string" }, vault: { type: "string" }, "no-schedule": { type: "boolean" }, "org-id": { type: "string" },
+      "account-id": { type: "string" }, "token-stdin": { type: "boolean" }, yes: { type: "boolean", short: "y" },
     },
   });
   if (flags.version) return console.log(VERSION);

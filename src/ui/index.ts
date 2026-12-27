@@ -50,7 +50,7 @@ const isHttps = (c: Context) => (c.req.header("x-forwarded-proto") ?? new URL(c.
 const safeNext = (p: unknown) => (typeof p === "string" && p.startsWith("/app/") && !p.startsWith("//") ? p : "/app/memories");
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
-export function createUi(pool: Pool, opts: { authorized: (req: Request) => boolean }) {
+export function createUi(pool: Pool, opts: { authorized: (req: Request) => boolean; saved: () => Promise<unknown> }) {
   const ui = new Hono<Env>();
 
   async function secret(): Promise<Secret | null> {
@@ -237,6 +237,7 @@ export function createUi(pool: Pool, opts: { authorized: (req: Request) => boole
       `INSERT INTO memories (title, content, category, provenance, importance, tags, source)
        VALUES ($1, $2, $3, $4, $5, $6, 'web-ui') RETURNING id`,
       [m.title, m.content, m.category, m.provenance, m.importance, m.tags]);
+    await opts.saved();
     return c.redirect(`/app/memories/${rows[0].id}?saved=1`, 303);
   });
 
@@ -265,6 +266,7 @@ export function createUi(pool: Pool, opts: { authorized: (req: Request) => boole
         WHERE id = $1 AND archived_at IS NULL`,
       [id, m.title, m.content, m.category, m.provenance, m.importance, m.tags]);
     if (!rowCount) return c.html(notFoundView(c.get("nonce"), await counts()), 404);
+    await opts.saved();
     return c.redirect(`/app/memories/${id}?saved=1`, 303);
   });
 
@@ -412,6 +414,7 @@ export function createUi(pool: Pool, opts: { authorized: (req: Request) => boole
     } finally {
       db.release();
     }
+    await opts.saved();   // a merge changes the text
     return c.redirect(`/app/review?done=${action}`, 303);
   });
 

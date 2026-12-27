@@ -16,6 +16,7 @@
     "deploy": "neon deploy --env .env.local",
     "connect-info": "node scripts/connect-info.mjs",
     "bench": "node --no-warnings bench/run.mjs",
+    "bench:search": "node --no-warnings bench/search.mjs",
     "typecheck": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --allowImportingTsExtensions src/index.ts"
   },
   "keywords": ["mcp", "cli", "memory", "claude", "ai", "neon", "postgres", "obsidian", "notion", "self-hosted"],
