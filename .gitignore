@@ -13,4 +13,5 @@ notion-sync/state.json
 notion-sync/sync.log
 notion-sync/sync.lock
 bench/scenarios.local.json
+bench/search.local.json
 bench/results/

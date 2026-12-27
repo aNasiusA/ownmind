@@ -1,0 +1,7 @@
+[
+  { "type": "direct", "q": "git workflow", "alt": ["branching", "version control"], "expect": [1] },
+  { "type": "reworded", "q": "subtitles", "alt": ["captions", "transcription"], "expect": [2] },
+  { "type": "typo", "q": "git worflow", "alt": ["git workflow"], "expect": [1] },
+  { "type": "question", "q": "which branch should I commit to", "alt": ["git workflow", "branching"], "expect": [1] },
+  { "type": "none", "q": "dentist appointment", "alt": ["teeth", "dental"], "expect": [] }
+]
