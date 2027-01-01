@@ -3,6 +3,7 @@
 // code on disk, not what is deployed. Your memories aren't changed. With search by meaning on, the searches go to
 // Cloudflare, and memories without an up-to-date embedding get one, as in any search.
 //
+//   npm run bench:search -- --words-only  disable embedding requests and refreshes, use separate search-words-* reports
 //   npm run bench:search                 run, save as bench/results/search-latest.json, compare with search-baseline.json
 //   npm run bench:search -- --save NAME  also save as bench/results/search-NAME.json (use "baseline" for the first run)
 //   npm run bench:search -- --vs NAME    compare with another saved run
@@ -17,6 +18,12 @@ import { fileURLToPath } from "node:url";
 import { readEnv } from "../scripts/env.mjs";
 
 Object.assign(process.env, readEnv());
+const wordsOnly = process.argv.includes("--words-only");
+if (wordsOnly) {
+  delete process.env.CLOUDFLARE_ACCOUNT_ID;
+  delete process.env.CLOUDFLARE_API_TOKEN;
+}
+const prefix = wordsOnly ? "search-words" : "search";
 console.log = ((log) => (...a) => { if (!String(a[0]).startsWith('{"event":"tool_call"')) log(...a); })(console.log);
 const { default: app } = await import("../src/index.ts");
 
@@ -91,22 +98,22 @@ const noise = Object.fromEntries(MODES.map((mode) => [mode, {
   clean: unanswerable.filter((r) => !r[mode].returned).length,
   returned: unanswerable.reduce((s, r) => s + r[mode].returned, 0) / (unanswerable.length || 1),
 }]));
-const result = { at: new Date().toISOString(), cases: caseFile, summary, noise, rows };
+const result = { wordsOnly, at: new Date().toISOString(), cases: caseFile, summary, noise, rows };
 
 // ---- save
 fs.mkdirSync(here("results"), { recursive: true });
-const save = (name) => fs.writeFileSync(here(`results/search-${name}.json`), JSON.stringify(result, null, 2));
+const save = (name) => fs.writeFileSync(here(`results/${prefix}-${name}.json`), JSON.stringify(result, null, 2));
 save("latest");
 if (flag("--save")) save(flag("--save"));
 
 // ---- report
 const vsName = flag("--vs") ?? "baseline";
-const vsFile = here(`results/search-${vsName}.json`);
+const vsFile = here(`results/${prefix}-${vsName}.json`);
 const vs = fs.existsSync(vsFile) && flag("--save") !== vsName ? JSON.parse(fs.readFileSync(vsFile, "utf8")) : null;
 const pad = (v, w) => String(v).padEnd(w);
 const was = (now, then) => (then === undefined || then === now ? "" : ` (was ${then})`);
 
-console.log(`\nOwnMind search benchmark  ·  ${rows.length} searches  ·  ${caseFile}`);
+console.log(`\nOwnMind search benchmark${wordsOnly ? " (words only)" : ""}  ·  ${rows.length} searches  ·  ${caseFile}`);
 if (gone.length) console.log(`Note: no longer active, so can't be found: ${gone.join(", ")}. Update the cases.`);
 for (const mode of MODES) {
   console.log(`\n${mode === "alone" ? "Query alone" : "Query with synonyms"}`);

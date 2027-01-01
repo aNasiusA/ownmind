@@ -111,9 +111,8 @@ async function settle(db: PoolClient, newer: Row, ids: number[]): Promise<string
   return notes;
 }
 
-// Full-text search first; fall back to fuzzy (trigram) matching so typos and partial words still hit
-// (unless fuzzy is false).
-async function search(query: string, opts: { category?: string; tags?: string[]; limit: number; fuzzy?: boolean }) {
+// Recall requests fuzzy matching only when both full-text and semantic search miss.
+async function search(query: string, opts: { category?: string; tags?: string[]; limit: number; fuzzy?: "off" | "coverage" }) {
   const params: unknown[] = [query, opts.limit];
   let filter = IN_USE;
   if (opts.category) { params.push(opts.category); filter += ` AND category = $${params.length}`; }
@@ -131,20 +130,25 @@ async function search(query: string, opts: { category?: string; tags?: string[];
       LIMIT $2`,
     params,
   );
-  if (rows.length || opts.fuzzy === false) return rows;
+  if (rows.length || opts.fuzzy === "off") return rows;
 
-  // Nothing matched as a phrase: score each word on its own, fuzzily, so one typo or one
-  // matching word is enough ("cofee order" still finds "...flat white coffee...").
+  // Recall needs evidence from multiple words so "sourdough bread baking temperature"
+  // cannot match a trading note on "temperature" alone. Profile and duplicate checks
+  // pass longer text and still need individual word matches. Require one strong hit
+  // (0.6). For short queries allow a weaker second word so "hackathn awrds"
+  // still works. Longer queries have more chances for accidental partial matches.
   const words = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])].slice(0, 12);
   if (!words.length) return [];
+  const minMatches = opts.fuzzy === "coverage" && words.length > 1 ? Math.max(2, Math.ceil(words.length / 2)) : 1;
   params[0] = words;
+  params.push(minMatches, words.length <= 3 ? 0.4 : 0.6);
   const { rows: loose } = await pool.query<Row>(
     `SELECT ${COLS}, s.score + importance * 0.05 AS score
        FROM memories,
-            LATERAL (SELECT sum(ws) AS score, max(ws) AS best
+            LATERAL (SELECT sum(ws) AS score, max(ws) AS best, count(*) FILTER (WHERE ws >= $${params.length}) AS matches
                        FROM (SELECT word_similarity(w, coalesce(title, '') || ' ' || content || ' ' || tags_text(tags)) AS ws
                                FROM unnest($1::text[]) AS w) x) s
-      WHERE ${filter} AND s.best >= 0.6
+      WHERE ${filter} AND s.best >= 0.6 AND s.matches >= $${params.length - 1}
       ORDER BY score DESC
       LIMIT $2`,
     params,
@@ -160,7 +164,7 @@ function best(lists: Row[][]) {
 }
 
 // Search by words. The AI calling recall passes other phrasings and synonyms; each is searched.
-async function searchByWords(queries: string[], opts: { category?: string; tags?: string[]; limit: number; fuzzy: boolean }) {
+async function searchByWords(queries: string[], opts: { category?: string; tags?: string[]; limit: number; fuzzy: "off" | "coverage" }) {
   const ranked = best(await Promise.all(queries.map((q) => search(q, opts))));
   // Drop weak tail matches (e.g. "git" inside "digital"): anything under 40% of the best score.
   return ranked.filter((r) => (r.score ?? 0) >= (ranked[0]?.score ?? 0) * 0.4);
@@ -197,12 +201,12 @@ function fuse(lists: Row[][]) {
 // Fuzzy matching only runs if nothing else matched, so one typo-tolerant guess can't crowd out real matches.
 async function searchAll(queries: string[], opts: { category?: string; tags?: string[]; limit: number }) {
   const [words, meaning] = await Promise.all([
-    searchByWords(queries, { ...opts, fuzzy: false }),
+    searchByWords(queries, { ...opts, fuzzy: "off" }),
     searchByMeaning(queries, opts),
     embeddings.refresh(),   // catches up on edits made in Obsidian or Notion, for the next search
   ]);
   const found = meaning.length ? fuse([words, meaning]) : words;
-  return (found.length ? found : await searchByWords(queries, { ...opts, fuzzy: true })).slice(0, opts.limit);
+  return (found.length ? found : await searchByWords(queries, { ...opts, fuzzy: "coverage" })).slice(0, opts.limit);
 }
 
 // get_profile is loaded into every chat, so it only sends in full what every chat needs:
@@ -305,7 +309,7 @@ function slimToolList(server: McpServer) {
 
 function createServer() {
   const server = new McpServer(
-    { name: "ownmind", version: "2.2.0" },
+    { name: "ownmind", version: "2.2.1" },
     {
       // Every chat pays for this and for each tool's description and schema, so they say only what changes
       // what an AI does. bench/ measures the cost: npm run bench.
@@ -340,7 +344,7 @@ function createServer() {
       title: "Recall memories",
       description:
         "Search the user's memory. Call BEFORE answering anything about the user, their work, projects, people, money, plans or past decisions, instead of guessing. " +
-        "Use short keywords; matching is by words, not meaning, so add synonyms in `alternatives`. " +
+        "Use a short query. Search matches words and, when embeddings are enabled, meaning. Add synonyms in `alternatives` when helpful. " +
         "Returns pointers; read the ones that matter with get_memory.",
       inputSchema: {
         query: z.string().min(1),
