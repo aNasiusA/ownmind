@@ -183,7 +183,7 @@ Then paste the lists into a chat with any connected AI and ask it to save them w
 | Tool | What it does |
 |---|---|
 | `get_profile` | Loads who you are, your preferences and standing rules for how to work with you. Called at the start of each chat, with a one-line `context` of what the chat is about. To save tokens it sends your important rules in full (lower-importance rules only when the chat is about their topic), core facts and memories that match the context as one-line pointers, and everything else as titles only. Only rules you stated count: one an AI inferred is shown as unconfirmed, never loaded in full. |
-| `recall` | Searches memories (full-text + fuzzy, so small typos still match) and returns one-line pointers: id, title and the start of the text. Takes up to 4 `alternatives` (synonyms or other phrasings) in the same call. Optional category and tag filters. |
+| `recall` | Searches by words and optionally by meaning, with fuzzy matching for typos, and returns one-line pointers: id, title and the start of the text. Takes up to 4 `alternatives` (synonyms or other phrasings) in the same call. Optional category and tag filters. |
 | `get_memory` | Reads memories in full by id, so an AI only loads the ones it needs. |
 | `remember` | Saves one fact with a short title, category, tags, importance (1-5), the name of the tool saving it, and whether you said it (`stated`) or the AI worked it out (`inferred`). Warns about near-duplicates. Takes `replaces`, the ids of memories the new fact contradicts (see [Conflicts](#conflicts)). |
 | `update_memory` | Changes an existing memory by id. Also takes `replaces`. |
@@ -371,9 +371,9 @@ The conflict rules still protect what you said: an inferred memory can't replace
 
 ## Search
 
-`recall` uses Postgres full-text search (with stemming, so "deploying" matches "deploy") ranked together with trigram similarity, then falls back to word-by-word fuzzy matching so typos like "cofee" still find "coffee". It's free and fast. To find things by meaning without paying for embeddings, it leans on the AI at both ends: `recall` takes synonyms and other phrasings in one call, and `remember` asks for a few search words the text doesn't use as tags, so "workout plan" can find a memory tagged `gym`.
+`recall` uses Postgres full-text search (with stemming, so "deploying" matches "deploy") ranked together with trigram similarity, then falls back to word-by-word fuzzy matching so typos like "cofee" still find "coffee". For multi-word queries the fuzzy fallback requires at least two distinct terms and at least half of the terms it checks. Short queries allow a weaker second match to accommodate typos. To find related memories without embeddings, it leans on the AI at both ends: `recall` takes synonyms and other phrasings in one call, and `remember` asks for a few search words the text doesn't use as tags, so "workout plan" can find a memory tagged `gym`.
 
-What it can't do is match meaning without shared words: "what do I drink in the morning" won't find "prefers oat milk flat whites". For that, turn on search by meaning.
+Word search alone can miss related memories with no shared words. For example, "what do I drink in the morning" won't find "prefers oat milk flat whites". For that, turn on search by meaning.
 
 ### Search by meaning (optional)
 
@@ -399,6 +399,8 @@ By hand: set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in `.env.local`,
 ### Measuring search
 
 `npm run bench:search` (in a clone of this repository) runs a list of searches against your database and reports how often the right memory came up, and how high. Copy `bench/search.example.json` to `bench/search.local.json`, which is git-ignored, and fill it with your own searches and memory ids. Save a run with `-- --save baseline` before changing anything, and later runs are compared with it.
+
+Use `npm run bench:search -- --words-only` to isolate word matching. This mode skips Cloudflare requests and embedding refreshes and saves separate `search-words-*` reports. It still queries your database.
 
 ## Security and privacy
 
